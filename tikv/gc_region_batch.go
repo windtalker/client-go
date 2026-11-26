@@ -44,7 +44,8 @@ type GCResolveLocksOptions struct {
 	ScanLockLimit uint32
 	// BypassRegionCache keeps scan-only Region metadata in temporary batches.
 	// The default false preserves the existing RangeTaskRunner behavior.
-	// Real locks and stale routes still use the normal cache and lock resolver.
+	// Scan retries stay batch-local; real locks use the normal global cache
+	// and lock resolver.
 	BypassRegionCache bool
 }
 
@@ -190,35 +191,39 @@ type gcBatchLockResolver struct {
 func (r *gcBatchLockResolver) ScanLocksInOneRegion(bo *Backoffer, key, endKey []byte,
 	maxVersion uint64, limit uint32,
 ) ([]*txnlock.Lock, *locate.KeyLocation, error) {
-	loc := r.batch.LocateKey(key)
-	if loc == nil {
-		return r.RegionLockResolver.ScanLocksInOneRegion(bo, key, endKey, maxVersion, limit)
-	}
-	reqEndKey := loc.EndKey
-	if len(endKey) > 0 && (len(reqEndKey) == 0 || bytes.Compare(endKey, reqEndKey) < 0) {
-		reqEndKey = endKey
-	}
-	req := tikvrpc.NewRequest(tikvrpc.CmdScanLock, &kvrpcpb.ScanLockRequest{
-		MaxVersion: maxVersion, Limit: limit, StartKey: key, EndKey: reqEndKey,
-	})
 	store := r.GetStore()
-	resp, err := r.batch.SendReq(bo, req, loc.Region, ReadTimeoutMedium, store.GetTiKVClient(), store.GetOracle())
-	if err != nil {
-		return nil, loc, err
-	}
-	regionErr, err := resp.GetRegionError()
-	if err != nil {
-		return nil, loc, err
-	}
-	if regionErr != nil {
-		r.batch.Invalidate(loc.Region)
-		if err := bo.Backoff(BoRegionMiss(), errors.New(regionErr.String())); err != nil {
+	for {
+		loc, err := r.batch.LocateKey(bo, key)
+		if err != nil {
 			return nil, loc, err
 		}
-		return r.RegionLockResolver.ScanLocksInOneRegion(bo, key, endKey, maxVersion, limit)
+		reqEndKey := loc.EndKey
+		if len(endKey) > 0 && (len(reqEndKey) == 0 || bytes.Compare(endKey, reqEndKey) < 0) {
+			reqEndKey = endKey
+		}
+		req := tikvrpc.NewRequest(tikvrpc.CmdScanLock, &kvrpcpb.ScanLockRequest{
+			MaxVersion: maxVersion, Limit: limit, StartKey: key, EndKey: reqEndKey,
+		})
+		resp, err := r.batch.SendReq(bo, req, loc.Region, ReadTimeoutMedium, store.GetTiKVClient(), store.GetOracle())
+		if err != nil {
+			return nil, loc, err
+		}
+		regionErr, err := resp.GetRegionError()
+		if err != nil {
+			return nil, loc, err
+		}
+		if regionErr != nil {
+			if err := bo.Backoff(BoRegionMiss(), errors.New(regionErr.String())); err != nil {
+				return nil, loc, err
+			}
+			// The sender updates or invalidates the private route. Re-locate
+			// and rebuild the request here so split/merge retries use the new
+			// boundaries without populating the global RegionCache.
+			continue
+		}
+		locks, err := decodeScanLocksResponse(resp)
+		return locks, loc, err
 	}
-	locks, err := decodeScanLocksResponse(resp)
-	return locks, loc, err
 }
 
 func (r *gcBatchLockResolver) ResolveLocksInOneRegion(bo *Backoffer, locks []*txnlock.Lock,

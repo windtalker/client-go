@@ -54,8 +54,8 @@ func (c *RegionCache) NewRegionBatch() *RegionBatch {
 
 // Load fetches at most limit Regions from PD without inserting them into the
 // parent cache. The returned end key is the boundary of this batch's task.
-// Missing leaders can leave gaps; LocateKey returns nil for these gaps so the
-// caller can use the normal RegionCache lookup and retry path.
+// Missing leaders can leave gaps; LocateKey fills them in this batch's private
+// cache using the normal RegionCache lookup and retry path.
 func (b *RegionBatch) Load(bo *retry.Backoffer, startKey []byte, limit int) ([]byte, error) {
 	b.Reset()
 	if limit <= 0 {
@@ -73,18 +73,10 @@ func (b *RegionBatch) Load(bo *retry.Backoffer, startKey []byte, limit int) ([]b
 	return regions[len(regions)-1].EndKey(), nil
 }
 
-// LocateKey looks up a key only in this batch. It never fetches from PD.
-func (b *RegionBatch) LocateKey(key []byte) *KeyLocation {
-	region := b.cache.tryFindRegionByKey(key, false)
-	if region == nil {
-		return nil
-	}
-	return &KeyLocation{
-		Region:   region.VerID(),
-		StartKey: region.StartKey(),
-		EndKey:   region.EndKey(),
-		Buckets:  region.getStore().buckets,
-	}
+// LocateKey uses this batch's private cache, loading missing or stale routes
+// from PD when necessary. Scan-only metadata never enters the parent cache.
+func (b *RegionBatch) LocateKey(bo *retry.Backoffer, key []byte) (*KeyLocation, error) {
+	return b.cache.LocateKey(bo, key)
 }
 
 // SendReq reuses the standard RPC sender and its retry logic with this batch's
@@ -99,7 +91,7 @@ func (b *RegionBatch) SendReq(bo *retry.Backoffer, req *tikvrpc.Request, region 
 }
 
 // Invalidate removes a stale route from further batch lookups. Subsequent scans
-// of that range fall back to the parent's normal lookup path.
+// of that range reload the route into this batch's private cache.
 func (b *RegionBatch) Invalidate(region RegionVerID) {
 	b.cache.InvalidateCachedRegion(region)
 }

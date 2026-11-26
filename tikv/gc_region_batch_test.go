@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/kvproto/pkg/errorpb"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -120,6 +121,15 @@ func gcBatchSplitKeys(n int) [][]byte {
 	return keys
 }
 
+func requireGCScanRegionsUncached(t *testing.T, store *KVStore, client *gcTrackingClient) {
+	t.Helper()
+	client.seen.Range(func(key, _ any) bool {
+		require.Nil(t, store.GetRegionCache().GetCachedRegionWithRLock(key.(locate.RegionVerID)),
+			"scan-only routes, including retries and PD reloads, must stay out of the global cache")
+		return true
+	})
+}
+
 func TestGCResolveLocksCacheModes(t *testing.T) {
 	for _, bypass := range []bool{false, true} {
 		t.Run(fmt.Sprintf("bypass=%t", bypass), func(t *testing.T) {
@@ -199,6 +209,7 @@ func TestGCResolveLocksMissingLeaderGap(t *testing.T) {
 	seen := 0
 	client.seen.Range(func(_, _ any) bool { seen++; return true })
 	require.Equal(t, 3, seen)
+	requireGCScanRegionsUncached(t, store, client)
 }
 
 func TestGCResolveLocksRegionChanges(t *testing.T) {
@@ -226,9 +237,104 @@ func TestGCResolveLocksRegionChanges(t *testing.T) {
 				want = 2
 			}
 			require.Equal(t, want, stat.CompletedRegions)
-			require.Positive(t, pdClient.gets.Load(), "stale batch routes must use the normal fallback")
+			require.Zero(t, pdClient.gets.Load(), "retry using the routes supplied by TiKV instead of looking them up again in PD")
+			requireGCScanRegionsUncached(t, store, client)
 		})
 	}
+}
+
+func TestGCResolveLocksRouteReloadStaysPrivate(t *testing.T) {
+	for _, regionErr := range []*errorpb.Error{
+		{EpochNotMatch: &errorpb.EpochNotMatch{}},
+		{RegionNotFound: &errorpb.RegionNotFound{}},
+	} {
+		t.Run(regionErr.String(), func(t *testing.T) {
+			store, _, pdClient, client := newGCBatchTestStore(t, []byte("m"), []byte("t"))
+			var once sync.Once
+			client.onScan = func(context.Context, *tikvrpc.Request) (*tikvrpc.Response, error) {
+				var resp *tikvrpc.Response
+				once.Do(func() {
+					resp = &tikvrpc.Response{Resp: &kvrpcpb.ScanLockResponse{RegionError: regionErr}}
+				})
+				return resp, nil
+			}
+			stat, err := ResolveLocksForGC(context.Background(), NewRegionLockResolver("test", store), 100,
+				GCResolveLocksOptions{Concurrency: 1, BypassRegionCache: true})
+			require.NoError(t, err)
+			require.Equal(t, 3, stat.CompletedRegions)
+			require.Equal(t, int32(1), pdClient.gets.Load(), "reload a route with no usable hint into the private cache")
+			requireGCScanRegionsUncached(t, store, client)
+		})
+	}
+}
+
+func TestGCResolveLocksRepeatedSplits(t *testing.T) {
+	store, cluster, pdClient, client := newGCBatchTestStore(t)
+	splitKeys := [][]byte{[]byte("m"), []byte("g"), []byte("d")}
+	splits := 0
+	client.onScan = func(_ context.Context, req *tikvrpc.Request) (*tikvrpc.Response, error) {
+		if len(req.ScanLock().StartKey) == 0 && splits < len(splitKeys) {
+			regionID, peerID := cluster.AllocID(), cluster.AllocID()
+			cluster.Split(req.RegionId, regionID, splitKeys[splits], []uint64{peerID}, peerID)
+			splits++
+		}
+		return nil, nil
+	}
+	stat, err := ResolveLocksForGC(context.Background(), NewRegionLockResolver("test", store), 100,
+		GCResolveLocksOptions{Concurrency: 1, BypassRegionCache: true})
+	require.NoError(t, err)
+	require.Equal(t, len(splitKeys), splits)
+	require.Equal(t, 4, stat.CompletedRegions)
+	require.Zero(t, pdClient.gets.Load())
+	requireGCScanRegionsUncached(t, store, client)
+}
+
+func TestGCBatchScanMergeKeepsTaskBoundary(t *testing.T) {
+	store, cluster, pdClient, client := newGCBatchTestStore(t, []byte("m"), []byte("t"))
+	batch := store.GetRegionCache().NewRegionBatch()
+	bo := NewGcResolveLockMaxBackoffer(context.Background())
+	endKey, err := batch.Load(bo, nil, 1)
+	require.NoError(t, err)
+	require.Equal(t, []byte("m"), endKey)
+	var once sync.Once
+	var ends [][]byte
+	client.onScan = func(_ context.Context, req *tikvrpc.Request) (*tikvrpc.Response, error) {
+		ends = append(ends, req.ScanLock().EndKey)
+		once.Do(func() {
+			other, _, _, _ := cluster.GetRegionByKey(mocktikv.NewMvccKey([]byte("m")))
+			cluster.Merge(req.RegionId, other.Id)
+		})
+		return nil, nil
+	}
+	resolver := &gcBatchLockResolver{RegionLockResolver: NewRegionLockResolver("test", store), batch: batch}
+	locks, loc, err := resolver.ScanLocksInOneRegion(bo, nil, endKey, 100, GCScanLockLimit)
+	require.NoError(t, err)
+	require.Empty(t, locks)
+	require.Equal(t, []byte("t"), loc.EndKey, "the merged Region extends beyond this task")
+	require.Equal(t, [][]byte{[]byte("m"), []byte("m")}, ends, "the retry must still stop at the original task boundary")
+	require.Zero(t, pdClient.gets.Load())
+	requireGCScanRegionsUncached(t, store, client)
+}
+
+func TestGCResolveLocksRouteRetryCancellation(t *testing.T) {
+	store, _, _, client := newGCBatchTestStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	attempts := 0
+	client.onScan = func(context.Context, *tikvrpc.Request) (*tikvrpc.Response, error) {
+		attempts++
+		if attempts == 3 {
+			cancel()
+		}
+		return &tikvrpc.Response{Resp: &kvrpcpb.ScanLockResponse{RegionError: &errorpb.Error{
+			EpochNotMatch: &errorpb.EpochNotMatch{},
+		}}}, nil
+	}
+	_, err := ResolveLocksForGC(ctx, NewRegionLockResolver("test", store), 100,
+		GCResolveLocksOptions{Concurrency: 1, BypassRegionCache: true})
+	require.Error(t, err)
+	require.Equal(t, 3, attempts)
+	requireGCScanRegionsUncached(t, store, client)
 }
 
 func TestGCResolveLocksCrossRegionLocks(t *testing.T) {
@@ -250,6 +356,11 @@ func TestGCResolveLocksCrossRegionLocks(t *testing.T) {
 				return resp, nil
 			}
 			client.onRPC = func(req *tikvrpc.Request) *tikvrpc.Response {
+				if req.Type == tikvrpc.CmdCheckTxnStatus || req.Type == tikvrpc.CmdCheckSecondaryLocks || req.Type == tikvrpc.CmdResolveLock {
+					assert.NotNil(t, store.GetRegionCache().GetCachedRegionWithRLock(
+						locate.NewRegionVerID(req.RegionId, req.RegionEpoch.ConfVer, req.RegionEpoch.Version)),
+						"lock recovery must route through the global cache")
+				}
 				switch req.Type {
 				case tikvrpc.CmdCheckTxnStatus:
 					primaryRegion = req.RegionId
@@ -269,8 +380,6 @@ func TestGCResolveLocksCrossRegionLocks(t *testing.T) {
 					return &tikvrpc.Response{Resp: &kvrpcpb.CheckSecondaryLocksResponse{Locks: locks}}
 				case tikvrpc.CmdResolveLock:
 					assert.Equal(t, scanRegion, req.RegionId)
-					assert.NotNil(t, store.GetRegionCache().GetCachedRegionWithRLock(
-						locate.NewRegionVerID(req.RegionId, req.RegionEpoch.ConfVer, req.RegionEpoch.Version)))
 					return &tikvrpc.Response{Resp: &kvrpcpb.ResolveLockResponse{}}
 				}
 				return nil
