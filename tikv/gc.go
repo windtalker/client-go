@@ -17,7 +17,6 @@ package tikv
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"sync"
 	"time"
 
@@ -28,7 +27,6 @@ import (
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/internal/locate"
 	"github.com/tikv/client-go/v2/internal/logutil"
-	"github.com/tikv/client-go/v2/kv"
 	"github.com/tikv/client-go/v2/metrics"
 	"github.com/tikv/client-go/v2/tikvrpc"
 	"github.com/tikv/client-go/v2/txnkv/rangetask"
@@ -41,23 +39,9 @@ const GCScanLockLimit = txnlock.ResolvedCacheSize / 2
 
 func (s *KVStore) resolveLocks(ctx context.Context, safePoint uint64, concurrency int) error {
 	lockResolver := NewRegionLockResolver("gc-client-go-api", s)
-	handler := func(ctx context.Context, r kv.KeyRange) (rangetask.TaskStat, error) {
-		return ResolveLocksForRange(ctx, lockResolver, safePoint, r.StartKey, r.EndKey, NewGcResolveLockMaxBackoffer, GCScanLockLimit)
-	}
-
-	runner := rangetask.NewRangeTaskRunnerWithID(
-		"resolve-locks-runner",
-		fmt.Sprintf("resolve-locks-runner-%d", safePoint),
-		s,
-		concurrency,
-		handler,
-	)
 	// Run resolve lock on the whole TiKV cluster. Empty keys means the range is unbounded.
-	err := runner.RunOnRange(ctx, []byte(""), []byte(""))
-	if err != nil {
-		return err
-	}
-	return nil
+	_, err := ResolveLocksForGC(ctx, lockResolver, safePoint, GCResolveLocksOptions{Concurrency: concurrency})
+	return err
 }
 
 // BaseRegionLockResolver is a base implementation of RegionLockResolver.
@@ -210,27 +194,34 @@ func scanLocksInOneRegionWithRange(bo *retry.Backoffer, store Storage, startKey 
 			}
 			continue
 		}
-		if resp.Resp == nil {
-			return nil, loc, errors.WithStack(tikverr.ErrBodyMissing)
-		}
-		locksResp := resp.Resp.(*kvrpcpb.ScanLockResponse)
-		if locksResp.GetError() != nil {
-			return nil, loc, errors.Errorf("unexpected scanlock error: %s", locksResp)
-		}
-		locksInfo := locksResp.GetLocks()
-		locks = make([]*txnlock.Lock, 0, len(locksInfo))
-		for _, lockInfo := range locksInfo {
-			if sharedLockInfos := lockInfo.GetSharedLockInfos(); len(sharedLockInfos) > 0 {
-				// expand shared lock into multiple locks, and drop the dummy wrapper lock.
-				for _, sharedLockInfo := range sharedLockInfos {
-					locks = append(locks, txnlock.NewLock(sharedLockInfo))
-				}
-				continue
-			}
-			locks = append(locks, txnlock.NewLock(lockInfo))
-		}
-		return locks, loc, nil
+		locks, err = decodeScanLocksResponse(resp)
+		return locks, loc, err
 	}
+}
+
+// decodeScanLocksResponse is shared by cached and temporary-batch ScanLock
+// routing so both paths handle shared locks and response errors identically.
+func decodeScanLocksResponse(resp *tikvrpc.Response) ([]*txnlock.Lock, error) {
+	if resp.Resp == nil {
+		return nil, errors.WithStack(tikverr.ErrBodyMissing)
+	}
+	locksResp := resp.Resp.(*kvrpcpb.ScanLockResponse)
+	if locksResp.GetError() != nil {
+		return nil, errors.Errorf("unexpected scanlock error: %s", locksResp)
+	}
+	locksInfo := locksResp.GetLocks()
+	locks := make([]*txnlock.Lock, 0, len(locksInfo))
+	for _, lockInfo := range locksInfo {
+		if sharedLockInfos := lockInfo.GetSharedLockInfos(); len(sharedLockInfos) > 0 {
+			// Expand shared lock into multiple locks, and drop the dummy wrapper lock.
+			for _, sharedLockInfo := range sharedLockInfos {
+				locks = append(locks, txnlock.NewLock(sharedLockInfo))
+			}
+			continue
+		}
+		locks = append(locks, txnlock.NewLock(lockInfo))
+	}
+	return locks, nil
 }
 
 // batchResolveLocksInOneRegion resolves locks in a region.
